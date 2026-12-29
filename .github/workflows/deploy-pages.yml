@@ -1,0 +1,141 @@
+name: 소방업무 도구 수동 배포
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "검토한 빌드의 실행 ID"
+        required: true
+        type: string
+      sha256:
+        description: "검토한 ZIP 파일의 SHA256"
+        required: true
+        type: string
+      mode:
+        description: "검사 또는 실제 공개 배포"
+        required: true
+        default: verify
+        type: choice
+        options:
+          - verify
+          - publish
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firetool-pages
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 검토한 빌드 가져오기
+        env:
+          GH_TOKEN: ${{ secrets.FIRETOOL_BUILD_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+          EXPECTED_SHA: ${{ inputs.sha256 }}
+        run: |
+          set -euo pipefail
+
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ ]]
+
+          REPO="wj-fire-tool/wj-firetool"
+
+          gh api "repos/$REPO/actions/runs/$RUN_ID" |
+            jq -e '
+              .conclusion == "success" and
+              .head_branch == "main" and
+              .event == "workflow_dispatch" and
+              (.path | split("@")[0]) == ".github/workflows/pages-build.yml"
+            ' > /dev/null
+
+          ARTIFACT_ID=$(gh api \
+            "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" |
+            jq -er '
+              [.artifacts[] |
+                select(.name == "github-pages-site" and
+                .expired == false)] |
+              if length == 1 then .[0].id
+              else error("Artifact not found")
+              end
+            ')
+
+          gh api \
+            "repos/$REPO/actions/artifacts/$ARTIFACT_ID/zip" \
+            > "$RUNNER_TEMP/firetool.zip"
+
+          echo "${EXPECTED_SHA,,}  $RUNNER_TEMP/firetool.zip" |
+            sha256sum --check
+
+      - name: 배포 파일 검사 및 압축 해제
+        run: |
+          python3 - <<'PY'
+          import os
+          import stat
+          import zipfile
+          from pathlib import PurePosixPath
+
+          archive = os.path.join(
+              os.environ["RUNNER_TEMP"], "firetool.zip"
+          )
+
+          with zipfile.ZipFile(archive) as z:
+              for f in z.infolist():
+                  p = PurePosixPath(f.filename)
+                  if (
+                      p.is_absolute()
+                      or ".." in p.parts
+                      or "\\" in f.filename
+                      or stat.S_ISLNK(f.external_attr >> 16)
+                      or any(
+                          x in {".git", ".github"}
+                          or x.startswith(".env")
+                          for x in p.parts
+                      )
+                      or p.suffix.lower() in {
+                          ".pem", ".key", ".p12", ".pfx"
+                      }
+                  ):
+                      raise SystemExit("Unsafe file detected")
+
+              z.extractall("site")
+          PY
+
+          test -f site/index.html
+          test -f site/404.html
+          test -f site/THIRD_PARTY_NOTICES.txt
+          test -d site/assets
+          test -d site/licenses
+
+          echo "Artifact verification passed"
+
+      - name: GitHub Pages 배포 파일 준비
+        if: inputs.mode == 'publish'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    if: inputs.mode == 'publish'
+    needs: prepare
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: 홈페이지 공개 배포
+        id: deployment
+        uses: actions/deploy-pages@v4
